@@ -360,6 +360,6 @@ func (a *App) daemon(idle time.Duration) int {
 		log.Print(err)
 		return 1
 	}
-	os.Remove(daemon.SocketPath(a.Dir))
+	daemon.CleanupSocket(a.Dir)
 	return 0
 }

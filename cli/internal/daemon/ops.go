@@ -307,6 +307,15 @@ func (s *Server) io(ctx context.Context, c *Conn, req Request) Response {
 			return p.GoHome(ctx)
 		}
 		w, h, err := c.size()
+		if err != nil && p.Span != nil {
+			// qunkong architecture v2: video no longer transits the board (direct
+			// AirPlay to the PC), so size() has no frame/status to learn from.
+			// Blind taps must normalize pts in the TRUE screen aspect — Span is the
+			// old mirror video space (554x1240, aspect 0.447) which differs from the
+			// real screen (720x1558, aspect 0.462); normalizing per-axis against a
+			// foreign aspect systematically skews every landing point.
+			w, h, err = 720.0, 1558.0, nil
+		}
 		if err != nil {
 			return err
 		}

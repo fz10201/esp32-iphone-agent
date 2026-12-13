@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +74,7 @@ func TestServeTokenIsMadeOnceAndPrivate(t *testing.T) {
 	if err != nil || len(t1) != 64 {
 		t.Fatalf("token %q: %v", t1, err)
 	}
-	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 || filepath.Dir(path) != a.Dir {
+	if st, _ := os.Stat(path); (st.Mode().Perm() != 0o600 && runtime.GOOS != "windows") || filepath.Dir(path) != a.Dir {
 		t.Fatalf("%s: %v", path, st.Mode())
 	}
 	if t2, _, _ := a.serveToken(); t2 != t1 {

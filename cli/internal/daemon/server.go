@@ -11,7 +11,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -522,13 +521,8 @@ func (s *Server) unpair(sel string) Response {
 	return ok(map[string]string{"id": ids[0], "message": "forgotten here; the board keeps its key until it is unpaired in the app"})
 }
 
-// Listen opens the daemon socket (AF_UNIX, also on Windows 10+).
+// Listen opens the daemon socket (AF_UNIX on unix; TCP loopback on Windows,
+// see socket_windows.go).
 func Listen(dir string) (net.Listener, error) {
-	path := SocketPath(dir)
-	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
-		c.Close()
-		return nil, errors.New("a daemon is already running")
-	}
-	os.Remove(path)
-	return net.Listen("unix", path)
+	return listenDaemon(dir)
 }

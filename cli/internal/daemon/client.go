@@ -24,7 +24,7 @@ type Client struct {
 }
 
 func (c *Client) dial() (net.Conn, error) {
-	return net.DialTimeout("unix", SocketPath(c.Dir), 2*time.Second)
+	return dialDaemon(c.Dir, 2*time.Second)
 }
 
 func (c *Client) ensure() error {

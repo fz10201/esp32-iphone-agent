@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -30,7 +31,7 @@ func (f fakeTransport) Connect(context.Context, ble.Found) (proto.Link, error) {
 func start(t *testing.T, tr ble.Transport) (*Client, *Server) { return startWith(t, tr, nil) }
 
 func startWith(t *testing.T, tr ble.Transport, dial func(context.Context, string) (proto.Link, error)) (*Client, *Server) {
-	dir, err := os.MkdirTemp("/tmp", "e32a")
+	dir, err := os.MkdirTemp("", "e32a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +92,7 @@ func TestPairInfoAndBusy(t *testing.T) {
 		t.Fatal("key not stored")
 	}
 	st, err := os.Stat(s.Dir + "/config.json")
-	if err != nil || st.Mode().Perm() != 0o600 {
+	if err != nil || (st.Mode().Perm() != 0o600 && runtime.GOOS != "windows") {
 		t.Fatalf("config.json mode %v %v", st.Mode(), err)
 	}
 
