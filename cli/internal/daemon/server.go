@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -202,6 +203,19 @@ func (s *Server) Do(ctx context.Context, req Request) Response {
 			return fail(err)
 		}
 		return ok(map[string]string{"reply": reply})
+	case "battery":
+		// The phone's own BLE Battery Service, read by the board over the HID
+		// link (firmware phonebattery: ATT client read of 0x180F/0x2A19).
+		// Send strips the ok/err envelope: payload is the bare level here.
+		reply, err := c.Send(ctx, "phonebattery")
+		if err != nil {
+			return fail(err)
+		}
+		level, perr := strconv.Atoi(strings.TrimSpace(reply))
+		if perr != nil || level < 0 || level > 100 {
+			return fail(fmt.Errorf("battery: board answered %q", reply))
+		}
+		return ok(map[string]any{"battery": level, "device": c.ID})
 	case "boardlog":
 		return s.boardLog(ctx, c)
 	case "net":

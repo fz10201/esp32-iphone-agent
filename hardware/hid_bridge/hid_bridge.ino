@@ -44,6 +44,7 @@
 #ifdef HID_TRANSPORT_BLE
 #include "ble_hid.h"
 #endif
+#include "phone_battery.h"
 #ifdef HID_DUAL
 #include "hid_dual.h"
 #endif
@@ -202,6 +203,9 @@ String run(const String &line) {
   }
 #endif
   if (cmd == "pace") return "ok " + String(PACE_VERSION);  // how moves are paced: the app recalibrates on a change
+  // Not an input action: before the HID-readiness gates. Reads the phone's own
+  // Battery Service over the bonded BLE link (qunkong console telemetry).
+  if (cmd == "phonebattery") return phone_battery_reply();
 #ifdef HID_TRANSPORT_BLE
   if (hid_ble() && !ble_hid_ready()) return "err Bluetooth HID not paired";
 #endif

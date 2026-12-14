@@ -168,7 +168,7 @@ func (a *App) Run(args []string) int {
 			return a.fail(errors.New("usage: esp32agent skill install"))
 		}
 		return a.skillInstall()
-	case "devices", "pair", "unpair", "calibrate":
+	case "devices", "pair", "unpair", "calibrate", "battery":
 		if _, err := parse(fs, rest); err != nil {
 			return a.fail(err)
 		}

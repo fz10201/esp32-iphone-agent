@@ -179,6 +179,36 @@ func TestReconnectsAfterTheLinkDrops(t *testing.T) {
 
 func mustHex(s string) []byte { b, _ := hex.DecodeString(s); return b }
 
+// battery: the daemon passes the firmware's phonebattery reply through as a
+// number; a firmware-level err surfaces unchanged (qunkong tile telemetry).
+func TestBatteryPassthrough(t *testing.T) {
+	b := fakeBoard()
+	b.Handle = func(cmd string) string {
+		if cmd == "phonebattery" {
+			return "ok 87"
+		}
+		return "ok"
+	}
+	c, _ := start(t, fakeTransport{b})
+	call(t, c, Request{Cmd: "pair"})
+	r, data := call(t, c, Request{Cmd: "battery"})
+	if r.Status != "ok" || data["battery"] != 87.0 {
+		t.Fatalf("battery: %+v %v", r, data)
+	}
+	if !strings.Contains(strings.Join(b.Commands, ","), "phonebattery") {
+		t.Fatalf("board got %s", strings.Join(b.Commands, ","))
+	}
+	b.Handle = func(cmd string) string {
+		if cmd == "phonebattery" {
+			return "err phone battery unreadable (no link, or the phone does not serve it)"
+		}
+		return "ok"
+	}
+	if r, _ := call(t, c, Request{Cmd: "battery"}); r.Status != "error" || !strings.Contains(r.Error, "unreadable") {
+		t.Fatalf("battery err passthrough: %+v", r)
+	}
+}
+
 type takenTransport struct{}
 
 func (takenTransport) Scan(context.Context, time.Duration) ([]ble.Found, error) {
