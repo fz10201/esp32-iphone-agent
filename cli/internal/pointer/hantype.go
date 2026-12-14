@@ -3,6 +3,7 @@ package pointer
 import (
 	"context"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -114,6 +115,10 @@ func plainKeys(s string) string {
 	return b.String()
 }
 
+// hanCommitSettle: rest between the last pinyin letter and the committing space. A space arriving while the IME
+// is still composing the candidate bar can be eaten (2026-12-15: 微信 needed a second space to commit).
+const hanCommitSettle = 350 * time.Millisecond
+
 // TypeHan types text with Chinese in it, piece by piece (see HanPieces). pick leaves the last piece's pinyin
 // composing, for the caller to tap the right candidate on the screen. It returns the keys typed, pieces split by
 // spaces ("wo yao 3 bei natie").
@@ -139,6 +144,9 @@ func (p *Pointer) TypeHan(ctx context.Context, text string, pick bool) (string, 
 		lead = ""
 		if pick && i == len(pieces)-1 {
 			break
+		}
+		if err := p.Sleep(ctx, hanCommitSettle); err != nil {
+			return strings.Join(typed, " "), err
 		}
 		if err := p.Key(ctx, "space"); err != nil {
 			return strings.Join(typed, " "), err
