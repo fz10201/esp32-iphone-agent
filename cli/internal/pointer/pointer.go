@@ -912,14 +912,13 @@ func (p *Pointer) HomeSwipe(ctx context.Context) error {
 	if err := p.moveXY(ctx, 0, max(p.Span.H/10, 20)); err != nil {
 		return err
 	}
-	if err := p.send(ctx, "press"); err != nil {
-		return err
-	}
-	err := p.moveTo(ctx, p.dx(0.5), p.dy(0.15), false)
-	if rerr := p.send(context.WithoutCancel(ctx), "release"); err == nil {
-		err = rerr
-	}
-	return err
+	// System gestures need ONE continuous stroke: press+move+release as separate board
+	// commands carry network gaps, and iOS reads a hesitant drag off the home bar as a
+	// content scroll (2026-12-15: settings pages scrolled, never went Home). The board's
+	// flick command is atomic — press, move, release with no pause between (its own comment:
+	// a lingering stroke from the home bar opened the app switcher instead of Home).
+	up := -int(math.RoundToEven(0.85 * float64(p.Span.H)))
+	return p.send(ctx, "flick 0 %d", up)
 }
 
 // dx, dy: mouse units from home for a target, less the origin home really leaves the pointer at.

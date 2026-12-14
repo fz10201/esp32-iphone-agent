@@ -127,8 +127,9 @@ func TestHomeSwipeIsAFlickFromTheHomeBar(t *testing.T) {
 	if err := p.HomeSwipe(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(d.sent, ",")
-	if !strings.Contains(joined, "press") || d.sent[len(d.sent)-1] != "release" || !strings.Contains(joined, "move 0 -676") {
+	// one atomic flick, not press+move+release: separate commands carry network gaps and
+	// iOS reads the hesitant drag as a content scroll (2026-12-15) / app switcher (2026-11-12)
+	if d.sent[len(d.sent)-1] != "flick 0 -680" {
 		t.Fatalf("sent %v", d.sent)
 	}
 }
@@ -140,7 +141,7 @@ func TestGoHomeFallsBackWithoutTheHomeKey(t *testing.T) {
 	if err := p.GoHome(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if d.sent[0] != "homescreen" || d.sent[1] != "key cmd+h" || d.sent[len(d.sent)-1] != "release" {
+	if d.sent[0] != "homescreen" || d.sent[1] != "key cmd+h" || !strings.HasPrefix(d.sent[len(d.sent)-1], "flick ") {
 		t.Fatalf("sent %v", d.sent)
 	}
 }
@@ -153,7 +154,7 @@ func TestGoHomeOverBluetoothFlicksWithoutCmdH(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(d.sent, ",")
-	if d.sent[0] != "homescreen" || strings.Contains(joined, "cmd+h") || !strings.Contains(joined, "press") {
+	if d.sent[0] != "homescreen" || strings.Contains(joined, "cmd+h") || !strings.Contains(joined, "flick ") {
 		t.Fatalf("sent %v", d.sent)
 	}
 }
