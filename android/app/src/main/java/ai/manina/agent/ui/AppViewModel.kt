@@ -30,6 +30,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -294,8 +295,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         env = e
     }
 
-    /** Starts the CLI's handoff; [open] shows the sign-in page (a Custom Tab). */
+    /**
+     * Starts the CLI's handoff; [open] shows the sign-in page (a Custom Tab). Tapped again while it waits, it opens the
+     * same page again: a new port and state would turn the page already open in the browser into a dead link.
+     */
     fun signIn(open: (String) -> Unit) {
+        val waiting = login
+        if (signingIn && waiting != null && waiting.isOpen && signInJob?.isActive == true) { open(signInUrl(waiting)); return }
         cancelSignIn()
         val server = LoginServer().also { login = it }
         if (ai.manina.agent.BuildConfig.DEBUG) android.util.Log.d("Manina", "signin: port ${server.port} state ${server.state}")
@@ -304,22 +310,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val cb = server.await()
                 app.auth.saveAccount(cb)
-                app.auth.bearer() // checks the token now, not at the first task
                 credentials = app.auth.credentials()
                 notice = null
+                // Checks the token now, not at the first task. A refused one signs out again; a slow or unreachable
+                // network keeps the account (the first task asks again): a request that hung used to leave the screen
+                // saying "not signed in" although the account was saved.
+                try { app.auth.bearer() } catch (e: ai.manina.agent.api.SignedOut) {
+                    app.auth.signOut(); credentials = null; throw e
+                } catch (e: java.io.IOException) { /* kept */ }
             } catch (e: Exception) {
-                if (e !is kotlinx.coroutines.CancellationException) notice = e.message
+                // Cancel closes the waiting server, which ends with "Socket closed": not an error to show.
+                if (e !is kotlinx.coroutines.CancellationException && isActive) notice = e.message
             } finally {
                 server.close()
                 signingIn = false
             }
         }
-        open(server.url(env, ai.manina.agent.api.InstallSource.of(app)))
+        open(signInUrl(server))
     }
 
+    private fun signInUrl(server: LoginServer) = server.url(env, ai.manina.agent.api.InstallSource.of(app),
+        zh = java.util.Locale.getDefault().language == "zh")
+
     fun cancelSignIn() {
+        signInJob?.cancel() // first, so the closed socket below reads as a cancel
         login?.close()
-        signInJob?.cancel()
         signingIn = false
     }
 
