@@ -225,6 +225,15 @@ String run(const String &line) {
     holdUntil = 0;
     return "ok";
   }
+  if (cmd == "reboot") {
+    // Clean board restart over any CLI link (Wi-Fi too): the BLE HID stack and
+    // all input channels re-init from scratch. Recovery path for a wedged
+    // digitizer after session churn — same effect as a power cycle, without
+    // physical access. Bonded pairing survives; the phone reconnects by itself.
+    if (arg.length()) return "err usage: reboot";
+    restartAt = (millis() + 500) | 1;  // after the reply has gone out
+    return "ok restarting";
+  }
   if (cmd == "home") {  // slam the pointer into the top-left corner: left first, then up along the left edge,
     // so it never rides the top edge from the right (that opened Control Center, 2026-11-06)
     // `home [MS [UP]]`: another report interval (1-30 ms) or number of reports up. The app tunes UP per iPad
