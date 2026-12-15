@@ -300,6 +300,8 @@ func (s *Server) io(ctx context.Context, c *Conn, req Request) Response {
 			return err
 		case "keys":
 			return p.Key(ctx, strings.ToLower(req.Text))
+		case "utype":
+			return p.TypeUnicode(ctx, req.Text)
 		case "button":
 			if !strings.EqualFold(req.Text, "HOME") {
 				return fmt.Errorf("button %s not supported on ESP32 Agent (only HOME)", req.Text)
@@ -333,6 +335,22 @@ func (s *Server) io(ctx context.Context, c *Conn, req Request) Response {
 			}
 		}
 		pt := func(i int) (float64, float64) { return req.Pts[i] / w, req.Pts[i+1] / h }
+		// The touch digitizer maps screen fractions 1:1 onto the panel: no calibration, no homing — and the
+		// calibration gate must not run for these (qunkong v2 has no video through the board, so Stale() can
+		// neither verify nor fix anything; firmware 0.2.19+ answers, older firmware errors "unknown command").
+		switch req.Cmd {
+		case "ttap":
+			x, y := pt(0)
+			return p.TouchTap(ctx, x, y, req.Ms)
+		case "tswipe":
+			x1, y1 := pt(0)
+			x2, y2 := pt(2)
+			return p.TouchSwipe(ctx, x1, y1, x2, y2)
+		case "pinch": // pts: centre x,y then the two radii in the same pixel space (normalized by width)
+			cx, cy := pt(0)
+			r1, r2 := req.Pts[2]/w, req.Pts[3]/w
+			return p.TouchPinch(ctx, cx, cy, r1, r2)
+		}
 		switch req.Cmd {
 		case "tap":
 			x, y := pt(0)

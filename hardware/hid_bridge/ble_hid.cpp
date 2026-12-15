@@ -10,9 +10,40 @@
 #include "nimble/nimble/host/include/host/ble_hs.h"
 #include "USBHIDKeyboard.h"
 #include "tusb.h"
+#include "src/hid/touch_report.h"
+
+// Touch Screen digitizer, Report ID 4: two finger collections (tip switch, contact identifier, X/Y 0..10000)
+// plus contact count — the IceScreenTouch layout iOS 27 delivers as real UITouch events when Accessibility >
+// Zoom is on at 1x (upstream issue #277: 0px tap error, pinch/rotate clean, zero stuck input). Always in the
+// Bluetooth report map; without Zoom the reports are simply inert.
+#define TOUCH_FINGER_DESC \
+  0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, \
+  0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, \
+  0x75, 0x07, 0x95, 0x01, 0x81, 0x03, \
+  0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x81, 0x02, \
+  0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0x10, 0x27, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, \
+  0x09, 0x31, 0x81, 0x02, \
+  0xC0
+#define TOUCH_SCREEN_DESC(rid) \
+  0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, \
+  0x85, rid, \
+  TOUCH_FINGER_DESC, TOUCH_FINGER_DESC, \
+  0x05, 0x0D, 0x09, 0x54, 0x15, 0x00, 0x25, 0x02, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, \
+  0xC0
+
+// Unicode input, Report ID 5: one UTF-16 code unit per report, typed as-is — Usage Page 0x10 bypasses IME
+// composition entirely (CJK/emoji direct, no clipboard, no candidate bar; ios-ble-hid-unicode, iOS 27 verified).
+// Send semantics: the unit is a key down, a 0x0000 report its release.
+#define HID_UNICODE_ARRAY_DESC(rid) \
+  0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, \
+  0x85, rid, \
+  0x05, 0x10, 0x15, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00, \
+  0x19, 0x00, 0x2A, 0xFF, 0xFF, \
+  0x75, 0x10, 0x95, 0x01, 0x81, 0x00, \
+  0xC0
 
 static NimBLEHIDDevice *hidDevice;
-static NimBLECharacteristic *inputs[3];
+static NimBLECharacteristic *inputs[5];
 static BleHidTarget target;
 static unsigned lastGeneration;
 static bool failed, releasePending;
@@ -30,6 +61,12 @@ static const int ABS_FULL = 32767, ABS_MOVE_SCALE = 50;  // as AbsMouse (abs_mou
 static uint16_t absX, absY;
 static size_t mouseReport() { return absMouse ? 6 : 5; }
 
+// Touch Screen digitizer state (Report ID 4): populated contact slots. A lift is reported tip=0 at the last
+// position before the empty report — lifting at (0,0) jumps the finger to the top-left corner (#277).
+static touch_contact touchSlots[TOUCH_CONTACTS];
+static int touchCount;
+void ble_hid_touch_lift();  // defined below ble_hid_poll, which calls it
+
 void ble_hid_use_absolute(bool on) { absMouse = on; }
 bool ble_hid_absolute() { return absMouse; }
 
@@ -38,6 +75,9 @@ static void resetReports() {
   inputs[0]->setValue(zero, mouseReport());
   inputs[1]->setValue(zero, 8);
   inputs[2]->setValue(zero, 2);
+  uint8_t tzero[TOUCH_REPORT_LEN] = {};
+  inputs[3]->setValue(tzero, sizeof tzero);
+  inputs[4]->setValue(zero, 2);
 }
 
 class HidSubscription : public NimBLECharacteristicCallbacks {
@@ -53,7 +93,9 @@ void ble_hid_begin(NimBLEServer *server) {
   static uint8_t relMap[] = {
     TUD_HID_REPORT_DESC_MOUSE(HID_REPORT_ID(1)),
     TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(2)),
-    TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(3))
+    TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(3)),
+    TOUCH_SCREEN_DESC(4),
+    HID_UNICODE_ARRAY_DESC(5)
   };
   static uint8_t absMap[] = {
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,  // Generic Desktop, Mouse, Application
@@ -67,14 +109,16 @@ void ble_hid_begin(NimBLEServer *server) {
     0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,  // Wheel
     0xC0, 0xC0,
     TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(2)),
-    TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(3))
+    TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(3)),
+    TOUCH_SCREEN_DESC(4),
+    HID_UNICODE_ARRAY_DESC(5)
   };
   if (absMouse) hid->setReportMap(absMap, sizeof absMap);
   else hid->setReportMap(relMap, sizeof relMap);
   hid->setManufacturer("ESP32 iPhone Agent");
   hid->setPnp(2, MANINA_USB_VID, MANINA_USB_PID, 0x0101);  // usb_id.h
   hid->setHidInfo(0, 3);
-  for (int i = 0; i < 3; i++) inputs[i] = hid->getInputReport(i + 1);
+  for (int i = 0; i < 5; i++) inputs[i] = hid->getInputReport(i + 1);
   resetReports();
   inputs[0]->setCallbacks(&hidSubscription);
   hid->getOutputReport(2)->setValue(uint8_t(0));
@@ -110,6 +154,7 @@ bool ble_hid_command_begin(uint32_t session) {
     mouseButtons = 0;
     memset(keys, 0, sizeof keys);
     releasePending = false;
+    touchCount = 0;
     lastGeneration = session;
   }
   return true;
@@ -178,6 +223,7 @@ void ble_hid_poll(bool timedHold) {
     else send(0, zero, 5);
     send(1, zero, 8);
     send(2, zero, 2);
+    if (touchCount) ble_hid_touch_lift();  // a stuck finger freezes the screen as a stuck button does (#203/#277)
     if (!failed) {
 #if DEBUG_SERIAL
       if (releasePending) Serial.println("BLE HID inputs released after command failure");
@@ -189,6 +235,39 @@ void ble_hid_poll(bool timedHold) {
       releasePending = true;
     }
   }
+}
+
+static void touchSend() {
+  uint8_t r[TOUCH_REPORT_LEN];
+  touch_pack(r, touchSlots, touchCount);
+  send(3, r, sizeof r);
+}
+
+// Finger down or moved in a slot (axes 0..TOUCH_AXIS_MAX). Slots stay populated until ble_hid_touch_lift;
+// the contact identifier is the slot number, stable across a drag.
+bool ble_hid_touch_point(int slot, uint16_t ax, uint16_t ay) {
+  if (slot < 0 || slot >= TOUCH_CONTACTS) return false;
+  if (touchCount <= slot) touchCount = slot + 1;
+  touchSlots[slot].tip = 1;
+  touchSlots[slot].id = (uint8_t)slot;
+  touchSlots[slot].x = ax;
+  touchSlots[slot].y = ay;
+  touchSend();
+  return !failed;
+}
+
+// Lift every finger at its last position, then send the empty report — the two-step clean lift (#277).
+void ble_hid_touch_lift() {
+  for (int i = 0; i < touchCount; i++) touchSlots[i].tip = 0;
+  if (touchCount) touchSend();
+  touchCount = 0;
+  touchSend();
+}
+
+// One UTF-16 code unit as a key down. The caller sends the 0x0000 release and paces the pair.
+void ble_hid_unicode(uint16_t unit) {
+  uint8_t r[2] = {(uint8_t)(unit & 0xff), (uint8_t)(unit >> 8)};
+  send(4, r, sizeof r);
 }
 
 static void absReport(int8_t wheel) {

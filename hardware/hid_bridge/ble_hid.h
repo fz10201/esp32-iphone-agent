@@ -22,6 +22,14 @@ bool ble_hid_command_ok();
 // sent report waited (ms) since the last call.
 void ble_hid_diag(uint32_t *sent, uint32_t *failed, uint32_t *waited, uint32_t *max_ms);
 
+// Touch Screen digitizer (Report ID 4, always in the Bluetooth map): real UITouch input when the phone has
+// Accessibility > Zoom on at 1x; inert otherwise. Axes 0..10000 (touch_scale converts the 0..32767 abs frame).
+bool ble_hid_touch_point(int slot, uint16_t ax, uint16_t ay);  // finger down/moved in slot 0..1
+void ble_hid_touch_lift();                                     // lift all at last positions, then empty
+// Unicode input (Report ID 5): one UTF-16 code unit, typed as-is (bypasses IME composition). The unit is a
+// key down — send a 0x0000 report as its release.
+void ble_hid_unicode(uint16_t unit);
+
 // Match the USB HID interface used by the command handler.
 class BleHidMouse {
 public:

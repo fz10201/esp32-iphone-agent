@@ -7,7 +7,12 @@
 //   abs <x> <y> [step] (the absolute mouse: `ptrmode abs` on the default image, either mode, or a flash.sh --abs
 //   build; 0-32767 across the screen; `home` and `move` still work)
 //   scroll <v> <h> | type <ascii text> | key <combo, e.g. cmd+h, enter>
-//   homescreen (the consumer-control Home key, "AC Home": iOS goes to the Home Screen, like a keyboard's home key)
+//   homescreen (the consumer-control Home key: AC Home over USB; over Bluetooth iOS ignores AC Home but takes
+//   Consumer Menu 0x0040 — verified iOS 27, upstream issue #277)
+//   ttap <x> <y> [ms] | tswipe <x1> <y1> <x2> <y2> [ms] [steps] | pinch <cx> <cy> <r1> <r2> [ms] [steps]
+//   (Bluetooth only; the touch digitizer, 0-32767 frame scaled to the 0-10000 axes; needs Settings >
+//   Accessibility > Zoom on at 1x — real UITouch input, no calibration)
+//   utype <utf-8 text> (Bluetooth only; Unicode Usage Page 0x10 input: CJK/emoji direct, no IME composition)
 
 #include <esp_task_wdt.h>
 #include <esp_mac.h>
@@ -32,6 +37,7 @@
 #include "src/airplay/airplay.h"
 #include "src/hid/arbiter.h"
 #include "src/hid/pace.h"
+#include "src/hid/touch_report.h"
 #include "src/hid/type_budget.h"
 #include "src/heard/heard.h"
 #include "src/net/lan_lock.h"
@@ -274,13 +280,58 @@ String run(const String &line) {
   }
   if (cmd == "click") { mouse.press(MOUSE_LEFT); delay(60); mouse.release(MOUSE_LEFT); holdUntil = 0; return "ok"; }
   if (cmd == "scroll") { mouse.move(0, 0, a, b); return "ok"; }
+#ifdef HID_TRANSPORT_BLE
+  // The touch digitizer (Zoom on at 1x): coordinates in the abs frame, scaled to the 0-10000 axes. Real UITouch
+  // input — no calibration, no AssistiveTouch cursor, no acceleration.
+  if (cmd == "ttap") {  // ttap X Y [MS]: down, hold (default 80 ms), lift at the same spot
+    if (!hid_ble()) return "err touch input is Bluetooth only";
+    long ms = sscanf(arg.c_str(), "%*ld %*ld %ld", &c) == 1 ? constrain(c, 20, 2000) : 80;
+    if (!ble_hid_touch_point(0, touch_scale(a), touch_scale(b))) return "err touch report failed";
+    delay(ms);
+    ble_hid_touch_lift();
+    return ble_hid_command_ok() ? "ok" : "err touch report failed";
+  }
+  if (cmd == "tswipe") {  // tswipe X1 Y1 X2 Y2 [MS] [STEPS]: a paced drag, then lift at the end point
+    if (!hid_ble()) return "err touch input is Bluetooth only";
+    long x2, y2, ms = 300, steps = 20;
+    if (sscanf(arg.c_str(), "%*ld %*ld %ld %ld %ld %ld", &x2, &y2, &ms, &steps) < 2)
+      return "err usage: tswipe X1 Y1 X2 Y2 [MS] [STEPS]";
+    steps = constrain(steps, 2, 100);
+    ms = constrain(ms, 50, 5000);
+    for (long i = 0; i <= steps; i++) {
+      if (!ble_hid_touch_point(0, touch_scale(a + (x2 - a) * i / steps), touch_scale(b + (y2 - b) * i / steps))) break;
+      esp_task_wdt_reset();
+      delay(ms / steps);
+    }
+    ble_hid_touch_lift();
+    return ble_hid_command_ok() ? "ok" : "err touch report failed";
+  }
+  if (cmd == "pinch") {  // pinch CX CY R1 R2 [MS] [STEPS]: two fingers sliding between radii around a centre
+    if (!hid_ble()) return "err touch input is Bluetooth only";
+    long r1, r2, ms = 400, steps = 20;
+    if (sscanf(arg.c_str(), "%*ld %*ld %ld %ld %ld %ld", &r1, &r2, &ms, &steps) < 2)
+      return "err usage: pinch CX CY R1 R2 [MS] [STEPS]";
+    steps = constrain(steps, 2, 100);
+    ms = constrain(ms, 50, 5000);
+    for (long i = 0; i <= steps; i++) {
+      long r = r1 + (r2 - r1) * i / steps;
+      bool ok = ble_hid_touch_point(0, touch_scale(a - r), touch_scale(b));
+      ok &= ble_hid_touch_point(1, touch_scale(a + r), touch_scale(b));
+      if (!ok) break;
+      esp_task_wdt_reset();
+      delay(ms / steps);
+    }
+    ble_hid_touch_lift();
+    return ble_hid_command_ok() ? "ok" : "err touch report failed";
+  }
+  if (cmd == "utype") return typeUnicode(arg);
+#endif
   if (cmd == "type") return typeText(arg);
   if (cmd == "key") return pressCombo(arg) ? "ok" : "err unknown key";
   if (cmd == "homescreen") {
-    // iOS ignores AC Home over Bluetooth (consumer reports do arrive: volume up shows), and Button 2 goes Home
-    // only after the user maps it in AssistiveTouch, which needs a button the board does not have
-    // (iPhone 15, 2026-11-19). The error sends the app to the swipe up from the home bar.
-    if (hid_ble()) return "err no Home key over Bluetooth HID: swipe up from the home bar";
+    // iOS ignores AC Home over Bluetooth (consumer reports do arrive: volume up shows), but takes Consumer
+    // Menu (0x0040) as the Home key — verified ~100 ms on iOS 27 (upstream issue #277 demo, iPhone + iPadOS).
+    if (hid_ble()) { consumer.press(0x0040); delay(40); consumer.release(); return ble_hid_command_ok() ? "ok" : "err consumer report failed"; }
     consumer.press(AC_HOME); delay(40); consumer.release();
     return "ok";
   }
@@ -322,6 +373,39 @@ String typeText(const String &s) {
   }
   return "ok";
 }
+
+#ifdef HID_TRANSPORT_BLE
+// `utype TEXT` (Bluetooth): type UTF-8 over the Unicode input report — Usage Page 0x10 delivers each UTF-16
+// code unit as-is, bypassing IME composition (no candidate bar, no committing space; CJK/emoji direct).
+// Send semantics (ios-ble-hid-unicode, iOS 27 verified): the unit is a key down, 0x0000 its release, 15 ms
+// each way — about 33 characters a second.
+String typeUnicode(const String &s) {
+  if (!hid_ble()) return "err unicode input is Bluetooth only";
+  const int total = s.length();
+  int pos = 0, typed = 0;
+  esp_task_wdt_reset();
+  while (pos < total) {
+    uint8_t b0 = (uint8_t)s[pos];
+    uint32_t cp;
+    if (b0 < 0x80) { cp = b0; pos += 1; }
+    else if ((b0 & 0xe0) == 0xc0 && pos + 1 < total) { cp = ((b0 & 0x1f) << 6) | ((uint8_t)s[pos+1] & 0x3f); pos += 2; }
+    else if ((b0 & 0xf0) == 0xe0 && pos + 2 < total) { cp = ((b0 & 0x0f) << 12) | (((uint8_t)s[pos+1] & 0x3f) << 6) | ((uint8_t)s[pos+2] & 0x3f); pos += 3; }
+    else if ((b0 & 0xf8) == 0xf0 && pos + 3 < total) { cp = ((b0 & 0x07) << 18) | (((uint8_t)s[pos+1] & 0x3f) << 12) | (((uint8_t)s[pos+2] & 0x3f) << 6) | ((uint8_t)s[pos+3] & 0x3f); pos += 4; }
+    else { pos += 1; continue; }  // a malformed byte is skipped, not typed
+    if (cp >= 0x10000) {  // supplementary plane: a surrogate pair of units
+      cp -= 0x10000;
+      ble_hid_unicode((uint16_t)(0xd800 + (cp >> 10))); delay(15); ble_hid_unicode(0); delay(15);
+      ble_hid_unicode((uint16_t)(0xdc00 + (cp & 0x3ff))); delay(15); ble_hid_unicode(0); delay(15);
+    } else {
+      ble_hid_unicode((uint16_t)cp); delay(15); ble_hid_unicode(0); delay(15);
+    }
+    typed++;
+    if ((typed & 7) == 0) esp_task_wdt_reset();
+    if (!ble_hid_command_ok()) return "err typed " + String(pos) + " of " + String(total) + ": report failed";
+  }
+  return "ok";
+}
+#endif
 
 static arb_state arb;  // the app or the CLI drives the phone, never both: src/hid/arbiter.h
 static void releaseHeldBy(int side) {
@@ -450,7 +534,8 @@ String board(const String &line, const String &id, char who) {
   bool usbLink = who == FROM_CLI && cli_slot() == CLI_USB_SLOT;
   if (usbLink && !hid_ble() &&
       (cmd == "move" || cmd == "click" || cmd == "press" || cmd == "release" || cmd == "abs" || cmd == "home" ||
-       cmd == "homescreen" || cmd == "flick" || cmd == "scroll" || cmd == "type" || cmd == "key"))
+       cmd == "homescreen" || cmd == "flick" || cmd == "scroll" || cmd == "type" || cmd == "key" ||
+       cmd == "ttap" || cmd == "tswipe" || cmd == "pinch" || cmd == "utype"))
     return "err switch the board to Bluetooth input first (hidmode ble)";
   // The CLI must not change what the app relies on: the mirroring format, the radio, the pairing.
   if (who == FROM_CLI && (cmd == "app" || cmd == "log" || cmd == "unpair" || cmd == "res" || cmd == "fps" ||
@@ -588,6 +673,15 @@ String board(const String &line, const String &id, char who) {
 // "abs":1 in the full and the short status while the pointer is the absolute mouse: the app sends `abs` and skips
 // calibration. "ptr" (the default image, either mode): the pointer can be switched with `ptrmode`.
 static const char *absField() { return absPointer() ? "\"abs\":1," : ""; }
+// "touch":1: the Bluetooth map carries the touch digitizer + unicode reports — ttap/tswipe/pinch/utype and the
+// Consumer Menu homescreen are available (touch needs Accessibility > Zoom on at 1x on the phone).
+static const char *touchField() {
+#ifdef HID_TRANSPORT_BLE
+  return "\"touch\":1,";
+#else
+  return "";
+#endif
+}
 
 static const char *cliVia() { return cli_wifi() ? "wifi" : cli_slot() == CLI_USB_SLOT ? "usb" : "ble"; }
 
@@ -596,11 +690,11 @@ String statusJson(bool full, char who) {
   VideoStats v = video_stats(who);
   char s[BOARD_STATUS_CAP];
   snprintf(s, sizeof s,
-           "{\"fw\":\"%s\",\"tchunk\":1,%s\"up\":%lu,\"rst\":\"%s\",\"heap\":%u,\"psram\":%u,\"usb\":\"%s\",\"net\":\"%s\",\"ip\":\"%s\",\"sta\":%d,"
+           "{\"fw\":\"%s\",\"tchunk\":1,%s%s\"up\":%lu,\"rst\":\"%s\",\"heap\":%u,\"psram\":%u,\"usb\":\"%s\",\"net\":\"%s\",\"ip\":\"%s\",\"sta\":%d,"
            "\"ap\":\"%s\",\"w\":%u,\"h\":%u,\"kbps\":%lu,\"fps\":%.1f,\"idr\":%lu,\"gop\":%lu,\"vage\":%lu,\"ovf\":%lu,\"fz\":%d,\"lost\":%lu,\"own\":%d,"
            "\"ble\":{\"mtu\":%u,\"phy\":%u,\"kbps\":%lu,\"drop\":%lu,\"rdrop\":%lu,\"n\":%d},"
            "\"udp\":{\"n\":%d,\"kbps\":%lu,\"nack\":%lu,\"drop\":%lu}}",
-           FW_VERSION, absField(), millis(), resetReason(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           FW_VERSION, absField(), touchField(), millis(), resetReason(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), usbState(), net_mode(), net_ip().c_str(), net_peers(),
            apStates[airplay_state()], cfg_width(), cfg_height(), (unsigned long)v.kbps, v.fps, (unsigned long)v.idr_ms,
            (unsigned long)v.gop_bytes, (unsigned long)v.age_ms, (unsigned long)v.overflows, v.frozen, (unsigned long)v.lost, lan_locked(), ble_mtu(), ble_phy(), (unsigned long)ble_kbps(), (unsigned long)ble_drops(),

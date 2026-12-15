@@ -790,6 +790,31 @@ func (p *Pointer) Type(ctx context.Context, text string) (string, error) {
 
 func (p *Pointer) Key(ctx context.Context, combo string) error { return p.send(ctx, "key %s", combo) }
 
+// The firmware touch digitizer (Bluetooth, firmware 0.2.19+; needs Settings > Accessibility > Zoom on at 1x):
+// real UITouch input — coordinates are screen fractions scaled into the board's 0..32767 frame, no calibration,
+// no homing, no acceleration. ttap/tswipe/pinch error out on older firmware ("err unknown command").
+func (p *Pointer) TouchTap(ctx context.Context, x, y float64, holdMs int) error {
+	if holdMs <= 0 {
+		holdMs = 80
+	}
+	return p.send(ctx, "ttap %d %d %d", int(x*32767), int(y*32767), holdMs)
+}
+
+func (p *Pointer) TouchSwipe(ctx context.Context, x1, y1, x2, y2 float64) error {
+	return p.send(ctx, "tswipe %d %d %d %d", int(x1*32767), int(y1*32767), int(x2*32767), int(y2*32767))
+}
+
+// TouchPinch slides two fingers between radii r1..r2 around (cx, cy): pinch out when r2 > r1, pinch in otherwise.
+func (p *Pointer) TouchPinch(ctx context.Context, cx, cy, r1, r2 float64) error {
+	return p.send(ctx, "pinch %d %d %d %d", int(cx*32767), int(cy*32767), int(r1*32767), int(r2*32767))
+}
+
+// TypeUnicode types any UTF-8 text (CJK/emoji direct) over the HID Unicode page: no IME composition, no
+// candidate bar, no committing space.
+func (p *Pointer) TypeUnicode(ctx context.Context, text string) error {
+	return p.send(ctx, "utype %s", text)
+}
+
 // GoHome goes to the Home Screen like the app's leaveApp: the consumer-control Home key, then Cmd+H, then the flick
 // up from the home bar, each until the screen really changes. The board acknowledges a key iOS ignores (seen on
 // an iPhone in a video app, 2026-10-21), so an "ok" alone proves nothing; without video the key's "ok" is all there is.
