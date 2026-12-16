@@ -66,14 +66,14 @@ type Server struct {
 	last   time.Time
 	active int
 	linkMu sync.Mutex // one scan or connect at a time
-	appAt  time.Time  // the board last said the app is using it (it then drops us)
+	appAt  map[string]time.Time // board id -> when it last said the app is using it (it then drops us)
 	stop   chan struct{}
 	once   sync.Once
 	hist   *history.Recorder
 }
 
 func (s *Server) Serve(l net.Listener) error {
-	s.conns, s.last, s.stop = map[string]*Conn{}, time.Now(), make(chan struct{})
+	s.conns, s.last, s.stop, s.appAt = map[string]*Conn{}, time.Now(), make(chan struct{}), map[string]time.Time{}
 	if s.ScanTime == 0 {
 		s.ScanTime = 4 * time.Second
 	}
@@ -166,7 +166,7 @@ func (s *Server) handle(nc net.Conn) {
 func (s *Server) Do(ctx context.Context, req Request) Response {
 	switch req.Cmd {
 	case "version":
-		return ok(map[string]string{"version": s.Version})
+		return ok(map[string]string{"version": s.Version, "transport": TransportMode()})
 	case "stop":
 		return ok(map[string]string{"message": "daemon stopping"})
 	case "devices":
@@ -175,6 +175,10 @@ func (s *Server) Do(ctx context.Context, req Request) Response {
 		return s.pair(ctx, req.Device)
 	case "unpair":
 		return s.unpair(req.Device)
+	case "setip":
+		// A board's static LAN address for Wi-Fi-first dialing (qunkong Batch D GO-4). No live
+		// connection needed — it is pushed for boards that are offline or not even paired yet.
+		return s.setIP(req.Device, req.Text)
 	}
 	c, err := s.conn(ctx, req.Device)
 	if err != nil {
@@ -301,7 +305,7 @@ const slotsFull = " If it was found before: both of its Bluetooth slots may be h
 
 // maybeFull: slotsFull for a computer paired with a board before (a first-time user just has none nearby).
 func (s *Server) maybeFull() string {
-	if s.Config == nil || len(s.Config.Boards) == 0 {
+	if s.Config == nil || s.Config.BoardCount() == 0 {
 		return ""
 	}
 	return slotsFull
@@ -357,16 +361,27 @@ var ErrAppBusy = errors.New("busy: the app is using the board; try again when it
 // The board drops the CLI while the app's link is up: don't reconnect for appWait after it said so.
 const appWait = 30 * time.Second
 
-func (s *Server) noteApp() {
+func (s *Server) noteApp(id string) {
 	s.mu.Lock()
-	s.appAt = time.Now()
+	s.appAt[id] = time.Now()
 	s.mu.Unlock()
 }
 
-func (s *Server) appBusy() bool {
+// appBusy: a board with id matching sel said within appWait that the app is using it. Per-board
+// now (qunkong Batch D GO-1): one board's app session no longer locks out the whole fleet.
+// With sel "" (the one-board case), any fresh notice counts, as before.
+func (s *Server) appBusy(sel string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.appAt.IsZero() && time.Since(s.appAt) < appWait
+	for id, at := range s.appAt {
+		if at.IsZero() || time.Since(at) >= appWait {
+			continue
+		}
+		if sel == "" || strings.EqualFold(id, sel) || len(sel) == 4 && strings.EqualFold(id[8:], sel) {
+			return true
+		}
+	}
+	return false
 }
 
 // conn returns the connected board for sel, connecting (scan + HELLO) if needed.
@@ -382,7 +397,7 @@ func (s *Server) conn(ctx context.Context, sel string) (*Conn, error) {
 	if len(live) == 1 {
 		return live[0], nil
 	}
-	if s.appBusy() {
+	if s.appBusy(sel) {
 		return nil, ErrAppBusy
 	}
 	f, err := s.pick(ctx, sel, true)
@@ -450,7 +465,7 @@ func (s *Server) open(ctx context.Context, f ble.Found, sel string, l proto.Link
 	if c == nil {
 		ff, _ := video.FFmpeg()
 		c = newConn(id, f.Name, ff)
-		c.onApp = s.noteApp
+		c.onApp = func() { s.noteApp(id) }
 		s.hearingFor(c)
 		dial := s.DialWiFi
 		if dial == nil {
@@ -459,6 +474,9 @@ func (s *Server) open(ctx context.Context, f ble.Found, sel string, l proto.Link
 		c.wifi = newWifiLink(dial, func(ctx context.Context, l proto.Link) (*proto.Session, error) {
 			return proto.Hello(ctx, l, s.Config.ClientIDBytes(), s.Config.Key)
 		})
+		if ip := s.Config.IP(id); ip != "" {
+			c.wifi.ip = ip // the static LAN address bound by `setip`: the way back with no status yet
+		}
 		if s.WiFiCheck > 0 {
 			c.wifi.every = s.WiFiCheck
 		}
@@ -467,7 +485,7 @@ func (s *Server) open(ctx context.Context, f ble.Found, sel string, l proto.Link
 	}
 	s.mu.Unlock()
 	c.attach(sess, "ble", l)
-	if err := c.start(); err != nil {
+	if err := c.start(ctx); err != nil {
 		c.detach(sess, err)
 		return nil, fmt.Errorf("board %s did not answer: %w", id, err)
 	}
@@ -511,12 +529,40 @@ func (s *Server) pair(ctx context.Context, sel string) Response {
 	return ok(map[string]any{"id": c.ID, "name": c.Name, "message": "paired"})
 }
 
+// setIP binds a board's static LAN address ("", clears it). The id may be a full 12-hex board id
+// or a selector; a board that is not paired yet gets an IP-only entry. A live connection gets the
+// address handed to its Wi-Fi mover at once, so the next check dials it.
+func (s *Server) setIP(sel, ip string) Response {
+	ip = strings.TrimSpace(ip)
+	if ip != "" {
+		if a := net.ParseIP(ip); a == nil || a.IsUnspecified() {
+			return fail(fmt.Errorf("setip: %q is not an IP address", ip))
+		}
+	}
+	id := strings.ToLower(strings.TrimSpace(sel))
+	if len(id) != 12 {
+		ids := s.Config.Match(id)
+		if len(ids) != 1 {
+			return fail(fmt.Errorf("setip: %d boards match %q; pass the 12-hex board id", len(ids), sel))
+		}
+		id = ids[0]
+	}
+	if err := s.Config.SetIP(id, ip); err != nil {
+		return fail(err)
+	}
+	s.mu.Lock()
+	c := s.conns[id]
+	s.mu.Unlock()
+	if c != nil && c.wifi != nil {
+		c.wifi.setIP(ip)
+	}
+	return ok(map[string]string{"id": id, "ip": ip})
+}
+
 func (s *Server) unpair(sel string) Response {
 	var ids []string
 	if sel == "" {
-		for id := range s.Config.Boards {
-			ids = append(ids, id)
-		}
+		ids = s.Config.BoardIDs()
 	} else {
 		ids = s.Config.Match(sel)
 	}

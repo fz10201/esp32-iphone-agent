@@ -132,8 +132,10 @@ func (c *Conn) attach(s *proto.Session, via string, l proto.Link) error {
 // start turns on the CLI's video stream on a fresh session; also the client's proof of K (the board sends
 // nothing before it), so the board moves the session to this link now.
 // It goes on from the decoder's last AU: after the GOP fills, starting over from its IDR is no longer possible.
-func (c *Conn) start() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// ctx cancels the wait (qunkong Batch D GO-2): a dialer whose deadline passes no longer leaves the
+// stream-on command running to attach a session nobody waits for.
+func (c *Conn) start(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err := c.Send(ctx, "stream on at "+strconv.FormatUint(uint64(c.resumePoint()), 10))
 	if err != nil && strings.HasPrefix(err.Error(), "usage") { // a firmware without `stream on at`
@@ -264,6 +266,21 @@ func (c *Conn) read(s *proto.Session, quit chan struct{}) {
 	c.detach(s, proto.ErrSession)
 }
 
+// replyBudget: how long a command may legally take on the board. A paced `move` ran 65 s on a
+// congested BLE link (board log), and `logs`/`net` round trips are seconds, not milliseconds —
+// a generic short RPC deadline would cut them mid-flight and orphan the board's queued work
+// (qunkong Batch D GO-2). The caller's ctx still bounds the wait when it ends sooner.
+func replyBudget(line string) time.Duration {
+	switch strings.Fields(line)[0] {
+	case "move", "flick", "abs", "tswipe", "pinch", "home", "press_for":
+		return 150 * time.Second
+	case "logs", "ota", "bench", "net", "utype", "type":
+		return 90 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
 // Send runs one command and returns the reply after "ok"; an "err" reply is an error.
 func (c *Conn) Send(ctx context.Context, line string) (string, error) {
 	c.mu.Lock()
@@ -289,8 +306,24 @@ func (c *Conn) Send(ctx context.Context, line string) (string, error) {
 		c.detach(s, err)
 		return "", err
 	}
+	// Dynamic wait (qunkong Batch D GO-2): the reply may take as long as the command itself — a
+	// paced move over a congested BLE link outlasts any RPC deadline, and cancellation still
+	// propagates (client gone, session ended).
+	wctx := ctx
+	var cancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) < replyBudget(line) {
+		wctx, cancel = context.WithTimeout(context.Background(), replyBudget(line))
+		go func() {
+			select {
+			case <-ctx.Done():
+				cancel()
+			case <-wctx.Done():
+			}
+		}()
+		defer cancel()
+	}
 	select {
-	case <-ctx.Done():
+	case <-wctx.Done():
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()

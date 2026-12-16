@@ -225,15 +225,8 @@ String run(const String &line) {
     holdUntil = 0;
     return "ok";
   }
-  if (cmd == "reboot") {
-    // Clean board restart over any CLI link (Wi-Fi too): the BLE HID stack and
-    // all input channels re-init from scratch. Recovery path for a wedged
-    // digitizer after session churn — same effect as a power cycle, without
-    // physical access. Bonded pairing survives; the phone reconnects by itself.
-    if (arg.length()) return "err usage: reboot";
-    restartAt = (millis() + 500) | 1;  // after the reply has gone out
-    return "ok restarting";
-  }
+  // `reboot` is answered in board(), before this function's HID-readiness gates: a wedged BLE
+  // stack is exactly when remote recovery must still reply (qunkong Batch D FW-2).
   if (cmd == "home") {  // slam the pointer into the top-left corner: left first, then up along the left edge,
     // so it never rides the top edge from the right (that opened Control Center, 2026-11-06)
     // `home [MS [UP]]`: another report interval (1-30 ms) or number of reports up. The app tunes UP per iPad
@@ -676,6 +669,26 @@ String board(const String &line, const String &id, char who) {
     ble_unpair();
     return "";
   }
+  // Recovery and telemetry commands live before drive()/run()'s HID-readiness gates (qunkong
+  // Batch D FW-2): a wedged BLE HID stack is exactly when remote recovery must still answer —
+  // the Wi-Fi link stays up and these are its only self-healing path. `net`/`logs`/`crash`/`own`
+  // are board commands too and already answered above.
+  if (cmd == "reboot") {
+    // Clean board restart over any CLI link (Wi-Fi too): the BLE HID stack and all input
+    // channels re-init from scratch — same effect as a power cycle, without physical access.
+    // Bonded pairing survives; the phone reconnects by itself.
+    if (arg.length()) return "err usage: reboot";
+    restartAt = (millis() + 500) | 1;  // after the reply has gone out
+    return "ok restarting";
+  }
+  if (cmd == "status") {  // on demand, the same JSON the status task pushes
+    String s = statusJson(true, who);
+    const size_t room = who == FROM_CLI ? cli_ctrl_room(cli_mtu()) : ble_mtu() - 3u;
+    if (s.length() > room) s = statusJson(false, who);
+    return "ok " + s;
+  }
+  if (cmd == "version") return "ok " + String(FW_VERSION);
+  if (cmd == "battery") return phone_battery_reply();
   return drive(line, who);
 }
 
@@ -684,9 +697,12 @@ String board(const String &line, const String &id, char who) {
 static const char *absField() { return absPointer() ? "\"abs\":1," : ""; }
 // "touch":1: the Bluetooth map carries the touch digitizer + unicode reports — ttap/tswipe/pinch/utype and the
 // Consumer Menu homescreen are available (touch needs Accessibility > Zoom on at 1x on the phone).
+// "touch":1 only while the Bluetooth map is actually usable (qunkong Batch D FW-3): BLE input mode
+// AND a ready HID link. In USB input mode, or while the phone's BLE link is down or wedged, ttap and
+// friends would only error — the status says so instead of advertising a dead capability.
 static const char *touchField() {
 #ifdef HID_TRANSPORT_BLE
-  return "\"touch\":1,";
+  return (hid_ble() && ble_hid_ready()) ? "\"touch\":1," : "\"touch\":0,";
 #else
   return "";
 #endif
@@ -781,10 +797,15 @@ void statusTask(void *) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(1000));
     diag_tick();
-    if (!ble_connected()) continue;
-    String s = statusJson(true, FROM_APP);
-    if (s.length() > ble_mtu() - 3u) s = statusJson(false, FROM_APP);
-    ble_status(s);
+    if (ble_connected()) {
+      String s = statusJson(true, FROM_APP);
+      if (s.length() > ble_mtu() - 3u) s = statusJson(false, FROM_APP);
+      ble_status(s);
+    }
+    // The CLI's frame is pushed regardless of phone BLE state (qunkong Batch D FW-1): when the
+    // phone's link drops or the BLE stack wedges, the Wi-Fi daemon must still get its status —
+    // with "hid":"off" — or its read timeout disconnects and reconnects every few seconds, and
+    // each reconnect storm makes the wedged link worse.
     if (cli_slot() >= 0) ble_cli_status(statusJson(true, FROM_CLI), statusJson(false, FROM_CLI));
   }
 }

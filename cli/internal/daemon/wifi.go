@@ -24,12 +24,16 @@ type wifiLink struct {
 
 	mu      sync.Mutex
 	mode    string    // "auto": Wi-Fi when reachable; "ble": stay on BLE
+	ip      string    // the board's static LAN address (config `setip`); fallback when no status came yet
 	retryAt time.Time // after a failed try, or a fall back
 	backoff time.Duration
+	lostAt  time.Time // dead-session reconnect backoff (its own ladder, fleet boards self-heal)
+	lostN   int
 	lastErr string
 	done    chan struct{}
 	once    sync.Once
 	moving  bool
+	dialMu  sync.Mutex // one :7202 dial at a time for this board (qunkong Batch D GO-1)
 }
 
 const (
@@ -37,6 +41,10 @@ const (
 	wifiBackoffMin = 10 * time.Second
 	wifiBackoffMax = time.Minute
 )
+
+// lostSteps paces background reconnects after the session died (a board reboot, a wedged link):
+// quick at first, then settled — a restarted board is back within seconds, a long outage is polled.
+var lostSteps = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
 
 // TransportMode is ESP32AGENT_TRANSPORT: "ble" keeps sessions on BLE; anything else is "auto".
 func TransportMode() string {
@@ -55,7 +63,15 @@ func (w *wifiLink) stop() { w.once.Do(func() { close(w.done) }) }
 
 func (w *wifiLink) setMode(m string) {
 	w.mu.Lock()
-	w.mode, w.retryAt, w.backoff, w.lastErr = m, time.Time{}, 0, ""
+	w.mode, w.retryAt, w.backoff, w.lostAt, w.lostN, w.lastErr = m, time.Time{}, 0, time.Time{}, 0, ""
+	w.mu.Unlock()
+}
+
+// setIP records the board's static LAN address and asks for a try soon: `setip` while the board is
+// away should dial the moment the address lands, not at the next backoff window.
+func (w *wifiLink) setIP(ip string) {
+	w.mu.Lock()
+	w.ip, w.retryAt, w.lostAt, w.lostN = ip, time.Time{}, time.Time{}, 0
 	w.mu.Unlock()
 }
 
@@ -102,6 +118,7 @@ func (w *wifiLink) run(c *Conn) {
 		}
 		w.mu.Lock()
 		mode, due := w.mode, time.Now().After(w.retryAt)
+		first, lostDue := w.lostN == 0, w.lostN > 0 && time.Now().After(w.lostAt)
 		w.mu.Unlock()
 		switch via := c.Via(); {
 		case via == "wifi" && mode == "ble":
@@ -112,7 +129,21 @@ func (w *wifiLink) run(c *Conn) {
 				w.fallBack(c, bl)
 			}
 		case via == "ble" && mode == "auto" && due:
-			if ip := boardIP(c); ip != "" {
+			if ip := w.dialIP(c); ip != "" {
+				w.up(c, ip)
+			}
+		case via == "" && mode == "auto" && (first || lostDue):
+			// The session is dead (board rebooted, link wedged): with a known address the daemon
+			// reconnects by itself on the lostSteps ladder — fleet boards come back without a
+			// worker asking first (qunkong Batch D GO-2). Wi-Fi-only boards have no BLE way back.
+			if ip := w.dialIP(c); ip != "" {
+				w.mu.Lock()
+				w.lostN++
+				if w.lostN > len(lostSteps) {
+					w.lostN = len(lostSteps)
+				}
+				w.lostAt = time.Now().Add(lostSteps[w.lostN-1])
+				w.mu.Unlock()
 				w.up(c, ip)
 			}
 		}
@@ -132,12 +163,26 @@ func boardIP(c *Conn) string {
 	return ip
 }
 
+// dialIP is the address to dial now: the live status's when there is one, else the static address
+// bound by `setip` — which is also the only way back onto a board whose session (and with it the
+// status feed) is already dead (qunkong Batch D GO-2/GO-4).
+func (w *wifiLink) dialIP(c *Conn) string {
+	if ip := boardIP(c); ip != "" {
+		return ip
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ip
+}
+
 // up opens the Wi-Fi link and moves the session to it.
 func (w *wifiLink) up(c *Conn, ip string) {
 	if !w.claim() {
 		return
 	}
 	defer w.release()
+	w.dialMu.Lock() // the board serves one :7202 client at a time; concurrent dials just queue (GO-1)
+	defer w.dialMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	dctx, dcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -153,18 +198,19 @@ func (w *wifiLink) up(c *Conn, ip string) {
 		w.failed("Wi-Fi link refused: " + errText(err))
 		return
 	}
-	if c.Via() != "ble" { // the BLE session ended meanwhile: the next request reconnects
+	via := c.Via()
+	if via != "ble" && via != "" { // the BLE session ended meanwhile: the next request reconnects
 		sess.Close()
 		return
 	}
 	c.attach(sess, "wifi", l)
-	if err := c.start(); err != nil {
+	if err := c.start(ctx); err != nil {
 		w.failed("Wi-Fi link: " + err.Error())
 		c.detach(sess, err) // falls back to BLE
 		return
 	}
 	w.mu.Lock()
-	w.backoff, w.lastErr = 0, ""
+	w.backoff, w.lastErr, w.lostAt, w.lostN = 0, "", time.Time{}, 0
 	w.mu.Unlock()
 	log.Printf("%s: session moved to Wi-Fi (%s)", c.ID, ip)
 }
@@ -177,7 +223,7 @@ func (w *wifiLink) fallBack(c *Conn, bl proto.Link) {
 	sess, err := w.hello(ctx, bl)
 	if err == nil {
 		if err = c.attach(sess, "ble", bl); err == nil {
-			err = c.start()
+			err = c.start(ctx)
 		}
 		if err == nil {
 			log.Printf("%s: session back on BLE", c.ID)

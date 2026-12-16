@@ -213,6 +213,14 @@ void airplay_set_display(uint16_t width, uint16_t height, uint8_t max_fps) {
 }
 
 bool airplay_start(const airplay_cfg *cfg) {
+#ifdef DISABLE_AIRPLAY
+  // qunkong fleet build (flash.sh -DDISABLE_AIRPLAY): 50 boards must not advertise 50 "ESP32
+  // Agent" receivers into every phone's Screen Mirroring list — mirroring comes from the
+  // console's own receivers, the board only carries HID.
+  (void)cfg;
+  ap_log("airplay: receiver disabled at build time");
+  return false;
+#else
   ap_cfg = *cfg;
   for (int i = 0; i < MAX_CONNS; i++) conns[i].fd = -1;
   if (!ap_crypto_init(cfg->ed25519_seed)) return false;
@@ -221,9 +229,14 @@ bool airplay_start(const airplay_cfg *cfg) {
   // 13.5 -> 27.9 KB), then everywhere when 0.2.15's internal heap fell to 16 KB after hours of mirroring and Bluetooth
   // stopped answering (2026-12-02, Manina04).
   return xTaskCreatePinnedToCoreWithCaps(server_task, "rtsp", 12 * 1024, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+#endif
 }
 
 void airplay_readvertise(void) {
+#ifdef DISABLE_AIRPLAY
+  return;  // receiver disabled at build time: a network change must not start advertising it
+#else
   mdns_free();
   ap_log(ap_mdns_start() ? "mdns: advertising again on the new network" : "mdns: advertising failed");
+#endif
 }

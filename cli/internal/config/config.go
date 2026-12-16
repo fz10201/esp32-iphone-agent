@@ -32,6 +32,7 @@ func Dir() (string, error) {
 type Board struct {
 	Key  string `json:"key"` // K, hex
 	Name string `json:"name,omitempty"`
+	IP   string `json:"ip,omitempty"` // static LAN address from the soft router (qunkong `setip`)
 }
 
 // Listen is `esp32agent listen`: hearing what the phone plays while it mirrors (docs/cli-protocol.md, "Phone audio").
@@ -51,8 +52,8 @@ func (l Listen) ListenMode() string {
 
 // GetListen and SetListen guard Listen while the daemon uses it.
 func (c *Config) GetListen() Listen {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.Listen
 }
 
@@ -69,7 +70,7 @@ type Config struct {
 	Boards   map[string]Board `json:"boards"` // board id (12 hex) → key
 	Listen   Listen           `json:"listen"`
 	path     string
-	mu       sync.Mutex
+	mu       sync.RWMutex
 }
 
 // Load reads config.json, creating the client id on first use.
@@ -124,8 +125,8 @@ func (c *Config) Save() error {
 
 // Key returns K for a board id, nil if not paired.
 func (c *Config) Key(boardID []byte) []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	k, _ := hex.DecodeString(c.Boards[hex.EncodeToString(boardID)].Key)
 	if len(k) != 32 {
 		return nil
@@ -155,8 +156,8 @@ func (c *Config) Forget(id string) error {
 
 // Match finds paired board ids for a selector: a full id, or the 4-hex name suffix ("ESP32 Agent 6AD5").
 func (c *Config) Match(sel string) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	sel = strings.ToLower(sel)
 	var out []string
 	for id := range c.Boards {
@@ -165,6 +166,46 @@ func (c *Config) Match(sel string) []string {
 		}
 	}
 	return out
+}
+
+// BoardCount: how many boards the config knows (paired or IP-only placeholders).
+func (c *Config) BoardCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.Boards)
+}
+
+// BoardIDs: every known board id, for callers that must not range the map unlocked.
+func (c *Config) BoardIDs() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ids := make([]string, 0, len(c.Boards))
+	for id := range c.Boards {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// IP: the static LAN address bound to a board id by `setip`, "" if none.
+func (c *Config) IP(id string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Boards[id].IP
+}
+
+// SetIP binds ("" unbinds) a board's static LAN address. Works for a board that is
+// not paired yet: the entry keeps just the IP until pairing fills in the key.
+func (c *Config) SetIP(id, ip string) error {
+	c.mu.Lock()
+	b := c.Boards[id]
+	b.IP = ip
+	if ip == "" && b.Key == "" && b.Name == "" {
+		delete(c.Boards, id)
+	} else {
+		c.Boards[id] = b
+	}
+	c.mu.Unlock()
+	return c.Save()
 }
 
 // CalibrationPath is where a board's pointer calibration lived before they were kept per phone (CLI 0.1.4): now

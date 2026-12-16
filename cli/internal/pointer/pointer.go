@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -809,10 +810,36 @@ func (p *Pointer) TouchPinch(ctx context.Context, cx, cy, r1, r2 float64) error 
 	return p.send(ctx, "pinch %d %d %d %d", int(cx*32767), int(cy*32767), int(r1*32767), int(r2*32767))
 }
 
+// The board's command line has room for about 120 bytes of text; a longer message is sent in
+// pieces on rune boundaries, 40 ms apart, so the queue is not flooded and no UTF-8 rune is cut
+// (qunkong Batch D GO-3; the Python client already chunks the same way).
+const utypeChunk = 120
+
 // TypeUnicode types any UTF-8 text (CJK/emoji direct) over the HID Unicode page: no IME composition, no
 // candidate bar, no committing space.
 func (p *Pointer) TypeUnicode(ctx context.Context, text string) error {
-	return p.send(ctx, "utype %s", text)
+	for start := 0; start < len(text); {
+		end := start
+		for end < len(text) {
+			_, size := utf8.DecodeRuneInString(text[end:])
+			if end > start && end-start+size > utypeChunk {
+				break
+			}
+			end += size
+		}
+		if err := p.send(ctx, "utype %s", text[start:end]); err != nil {
+			return err
+		}
+		start = end
+		if start < len(text) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(40 * time.Millisecond):
+			}
+		}
+	}
+	return nil
 }
 
 // GoHome goes to the Home Screen like the app's leaveApp: the consumer-control Home key, then Cmd+H, then the flick

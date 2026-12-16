@@ -9,6 +9,7 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <esp_mac.h>
 #include "mdns.h"
 #include "ap_internal.h"
 
@@ -76,7 +77,12 @@ bool ap_mdns_start(void) {
   size_t n;
   init_strings();
   if (mdns_init() != ESP_OK) return false;
-  mdns_hostname_set("iphone-agent");
+  // Unique per board (qunkong Batch D FW-5): same BT-MAC tail as the BLE name and DHCP hostname.
+  uint8_t btmac[6];
+  char host[24];
+  esp_read_mac(btmac, ESP_MAC_BT);
+  snprintf(host, sizeof host, "iphone-agent-%02X%02X", btmac[4], btmac[5]);
+  mdns_hostname_set(host);
   mdns_instance_name_set(ap_cfg.name);
   const kv *a = airplay_txt(&n);
   bool ok = add_service(ap_cfg.name, "_airplay", a, n);

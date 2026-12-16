@@ -8,7 +8,11 @@ static bool bleMode, changed;
 void hid_mode_load() {
   Preferences p;
   p.begin("hid", false);
+#ifdef HID_DEFAULT_BLE
+  bleMode = p.getBool("ble", true);  // qunkong fleet build (flash.sh -DHID_DEFAULT_BLE): a board that never chose is BLE from the factory
+#else
   bleMode = p.getBool("ble", false);  // a board that never chose: USB, as the standard firmware
+#endif
   changed = p.getBool("changed", false);
   if (changed) p.putBool("changed", false);
   // The pointer the mouse was built with (hid_dual.cpp, before setup). Saved as the USB choice only in USB mode: BLE

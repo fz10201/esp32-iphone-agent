@@ -52,6 +52,7 @@ for a in "$@"; do
     --ap-tune) DEFS+=" -DAP_TUNE=1" ;;
     --abs) ABS=1; USB_ONLY=1; DEPRECATED+=" --abs" ;;
     --no-audio) DEFS+=" -DNO_AIRPLAY_AUDIO=1" ;;
+    --fleet) DEFS+=" -DHID_DEFAULT_BLE=1 -DDISABLE_AIRPLAY=1" ;;  # qunkong build: BLE by default, no board AirPlay
     --crash-test) CRASH=1; DEFS+=" -DOTA_CRASH_TEST=1" ;;  # build only, then push it with ota_push.py
     --small-gop) DEFS+=" -DGOP_CAP_KB=256" ;;  # test build: the GOP fills (freezes) within minutes
     --*) echo "Unknown build option: $a" >&2; exit 1 ;;

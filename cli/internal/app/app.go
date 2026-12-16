@@ -41,6 +41,8 @@ const usage = `esp32agent: see and drive an iPhone through an ESP32 Agent board,
                                    Bluetooth, then moves the link to Wi-Fi (the iPhone mirrors over it too)
   net join SSID [PASSWORD]         the same, non-interactive
   net hotspot                      the board opens its own hotspot again
+  setip --device ID --ip IP        bind the board's static LAN address for Wi-Fi-first dialing
+                                   ("" clears it); works while the board is offline or unpaired
   calibrate                        measure the pointer (automatic on the first tap)
   listen                           what the iPhone played in the last 30 s, as words (or why it can't be heard)
   listen on|off                    hear the phone's sound while it mirrors (off by default)
@@ -204,6 +206,18 @@ func (a *App) Run(args []string) int {
 			return a.fail(err)
 		}
 		return a.call(daemon.Request{Cmd: "listen", Device: *dev, Text: strings.Join(pos, " ")})
+	case "setip":
+		ip := fs.String("ip", "", "the board's static LAN address (empty clears it)")
+		pos, err := parse(fs, rest)
+		if err != nil {
+			return a.fail(err)
+		}
+		if len(pos) == 1 && *ip == "" {
+			*ip = pos[0] // `setip --device ID IP` reads the same as `net join`
+		} else if len(pos) != 0 {
+			return a.fail(errors.New("usage: esp32agent setip --device ID [--ip IP]"))
+		}
+		return a.call(daemon.Request{Cmd: "setip", Device: *dev, Text: *ip})
 	case "screenshot":
 		return a.screenshot(fs, dev, rest)
 	case "screencapture":

@@ -83,7 +83,9 @@ static void noDefaultRoute() {
 static void startWifi() {
   WiFi.disconnect(true);
   WiFi.softAPdisconnect(true);
-  WiFi.setHostname("iphone-agent");
+  // Unique per board (qunkong Batch D FW-5): 50 boards on one DHCP list as "iphone-agent" are
+  // indistinguishable; the suffix is the BT MAC tail the fleet already uses as board_id.
+  WiFi.setHostname(("iphone-agent-" + board_suffix()).c_str());
   if (mode == "off") {  // diagnostics: BLE alone on the radio
     WiFi.mode(WIFI_OFF);
   } else if (mode == "sta") {
@@ -95,6 +97,9 @@ static void startWifi() {
     // a password afterwards would also have been joined by an open look-alike with its name.
     WiFi.setMinSecurity(staPass.isEmpty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK);
     WiFi.begin(staSsid.c_str(), staPass.c_str());
+    // A rack of 50 boards all shouting at full power raises the noise floor for everyone (qunkong
+    // Batch D FW-5): the AP is metres away, 11 dBm is plenty. AP mode already runs at 5 dBm.
+    WiFi.setTxPower(WIFI_POWER_11dBm);
   } else {
     WiFi.mode(WIFI_AP);
     WiFi.softAP(apSsid.c_str(), apPass.c_str(), 6, 0, 4);
@@ -137,9 +142,15 @@ void net_begin() {
   staSsid = prefs.getString("sta_ssid", "");
   staPass = prefs.getString("sta_pass", "");
 #ifdef BOOT_STA
-  mode = "sta";  // build-time test mode, not stored
+  mode = "sta";  // build-time network (flash.sh --sta)
   staSsid = WIFI_SSID;
   staPass = WIFI_PASS;
+  // Persisted too (qunkong Batch D FW-5): a --sta image must agree with NVS, or the first `net`
+  // reply claims "ap" while the link is STA, and provisioning tools could not tell what stuck.
+  // Same values every boot, so Preferences sees no churn beyond the first write.
+  prefs.putString("mode", "sta");
+  prefs.putString("sta_ssid", staSsid);
+  prefs.putString("sta_pass", staPass);
 #endif
   if (mode == "sta" && staSsid.isEmpty()) mode = "ap";
   lan_set_station(mode == "sta");
