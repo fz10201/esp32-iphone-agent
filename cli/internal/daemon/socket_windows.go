@@ -39,7 +39,13 @@ func daemonMutex(dir string) (windows.Handle, error) {
 	if err != nil {
 		return 0, err
 	}
-	return windows.CreateMutex(nil, false, name)
+	// ERROR_ALREADY_EXISTS is success: the handle then names the existing mutex, and ownership
+	// is decided by the wait below, not by who created it first.
+	mu, err := windows.CreateMutex(nil, false, name)
+	if err != nil && err != windows.ERROR_ALREADY_EXISTS {
+		return 0, err
+	}
+	return mu, nil
 }
 
 // dialDaemon reaches the running daemon: its loopback port is in the port file.
