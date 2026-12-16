@@ -32,3 +32,8 @@ hardware/tests/sim/cli_sim
 hardware/tests/sim/cli_sim.dSYM/
 hardware/tests/sim/*.o
 hardware/tests/sim/screen.h264
+
+# Local daemon home and stray build artifacts
+cli/home/
+cli/esp32agent*.exe
+
